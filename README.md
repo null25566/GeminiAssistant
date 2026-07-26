@@ -45,5 +45,5 @@
 
 ### 1. Клонирование репозитория
 ```bash
-git clone [https://github.com/ВАШ_НИК/GeminiAssistant.git](https://github.com/null25566/geminiAssistant.git)
-cd GeminiAssistant
+git clone https://github.com/null25566/geminiAssistant.git
+cd geminiAssistant
