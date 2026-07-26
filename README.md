@@ -29,7 +29,7 @@
 
 ## 📥 Скачать (Quick Start)
 
-Чтобы не собирать модель Vosk вручную, скачайте готовую сборку "из коробки":
+Готовая сборка уже содержит скомпилированное приложение и интегрированную модель Vosk:
 
 👉 **[Перейти на страницу релизов](../../releases)** и скачайте `VoiceGeminiAssistant-v1.0.0.zip`.
 
@@ -45,5 +45,5 @@
 
 ### 1. Клонирование репозитория
 ```bash
-git clone https://github.com/null25566/geminiAssistant.git
-cd geminiAssistant
+git clone https://github.com/null25566/GeminiAssistant.git
+cd GeminiAssistant
