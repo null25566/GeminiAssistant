@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using NAudio.Wave;
+using System.Speech.Synthesis;
 using Vosk;
 
 namespace GeminiAssistant;
@@ -20,8 +21,16 @@ public partial class Form1 : Form
     private VoskRecognizer? _voskRecognizer;
     private bool _isListening = false;
 
-    private System.Threading.Timer? _silenceTimer;
+    // Реальные индексы устройств записи (DeviceNumber), сопоставленные с позициями в micComboBox.
+    // Нужны, чтобы подпись "1. Название" / "Микрофоны не найдены" не ломала выбор устройства.
+    private readonly List<int> _micDeviceIndices = new();
+
+    // Один переиспользуемый таймер вместо пересоздания: Dispose/создание из потока NAudio гонялись.
+    private readonly System.Threading.Timer _silenceTimer;
+    private readonly object _timerLock = new();
     private string _accumulatedText = "";
+
+    private SpeechSynthesizer? _speechSynth;
 
     private Image? _attachedImage = null;
     private ComboBox modeComboBox = null!;
@@ -42,6 +51,8 @@ public partial class Form1 : Form
         InitializeComponent();
         EnsureCustomControlsExist(); 
 
+        _silenceTimer = new System.Threading.Timer(OnSilenceTimeout, null, Timeout.Infinite, Timeout.Infinite);
+
         try
     {
         var assembly = System.Reflection.Assembly.GetExecutingAssembly();
@@ -55,7 +66,10 @@ public partial class Form1 : Form
     {
         
     }
-        apiKeyTextBox.Text = Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? DefaultApiKey;
+        // Ключ от OpenRouter: сначала переменная окружения, иначе значение по умолчанию.
+        apiKeyTextBox.Text = Environment.GetEnvironmentVariable("OPENROUTER_API_KEY")
+                             ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") // обратная совместимость
+                             ?? DefaultApiKey;
 
         LoadMicrophones();
         InitVoskModel();
@@ -124,6 +138,7 @@ public partial class Form1 : Form
     private void LoadMicrophones()
     {
         micComboBox.Items.Clear();
+        _micDeviceIndices.Clear();
         int deviceCount = WaveIn.DeviceCount;
 
         if (deviceCount == 0)
@@ -137,6 +152,7 @@ public partial class Form1 : Form
         {
             var capabilities = WaveIn.GetCapabilities(i);
             micComboBox.Items.Add($"{i + 1}. {capabilities.ProductName}");
+            _micDeviceIndices.Add(i); // подпись "1. ..." -> реальный DeviceNumber 0
         }
 
         micComboBox.SelectedIndex = 0;
@@ -202,13 +218,24 @@ public partial class Form1 : Form
     {
         try
         {
-            int selectedDeviceIndex = micComboBox.SelectedIndex;
-            if (selectedDeviceIndex < 0) selectedDeviceIndex = 0;
+            // Берём реальный DeviceNumber по позиции в списке, а не сам SelectedIndex.
+            int selectedIndex = micComboBox.SelectedIndex;
+            if (selectedIndex < 0 || selectedIndex >= _micDeviceIndices.Count)
+            {
+                MessageBox.Show("Микрофон не выбран или не найден.", "Ошибка");
+                return;
+            }
+            int deviceNumber = _micDeviceIndices[selectedIndex];
+
+            lock (_timerLock)
+            {
+                _silenceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
 
             _accumulatedText = "";
             _waveIn = new WaveInEvent
             {
-                DeviceNumber = selectedDeviceIndex,
+                DeviceNumber = deviceNumber,
                 WaveFormat = new WaveFormat(16000, 16, 1)
             };
 
@@ -230,8 +257,10 @@ public partial class Form1 : Form
 
     private void StopListening()
     {
-        _silenceTimer?.Dispose();
-        _silenceTimer = null;
+        lock (_timerLock)
+        {
+            _silenceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
 
         if (_waveIn != null)
         {
@@ -254,6 +283,7 @@ public partial class Form1 : Form
         if (_voskRecognizer == null) return;
 
         string currentChunk = "";
+        bool isFinal = false;
 
         if (_voskRecognizer.AcceptWaveform(e.Buffer, e.BytesRecorded))
         {
@@ -263,6 +293,7 @@ public partial class Form1 : Form
             {
                 currentChunk = textProp.GetString() ?? "";
             }
+            isFinal = true;
         }
         else
         {
@@ -274,19 +305,32 @@ public partial class Form1 : Form
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(currentChunk))
-        {
-            _accumulatedText = currentChunk;
+        // Показываем уже сказанное + текущий (возможно частичный) результат,
+        // чтобы длинные фразы из нескольких финальных сегментов не терялись.
+        string displayText = _accumulatedText.Length > 0
+            ? $"{_accumulatedText} {currentChunk}".Trim()
+            : currentChunk;
 
+        if (isFinal && !string.IsNullOrWhiteSpace(currentChunk))
+        {
+            _accumulatedText = string.IsNullOrWhiteSpace(_accumulatedText)
+                ? currentChunk
+                : $"{_accumulatedText} {currentChunk}".Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(displayText))
+        {
             Invoke(() =>
             {
-                questionTextBox.Text = _accumulatedText;
-                statusLabel.Text = $"Слышу: {_accumulatedText} (жду 4 сек тишины...)";
+                questionTextBox.Text = displayText;
+                statusLabel.Text = $"Слышу: {displayText} (жду 4 сек тишины...)";
             });
 
-            
-            _silenceTimer?.Dispose();
-            _silenceTimer = new System.Threading.Timer(OnSilenceTimeout, null, 4000, Timeout.Infinite);
+            // Перезаряжаем единственный таймер вместо Dispose/создания — без гонок.
+            lock (_timerLock)
+            {
+                _silenceTimer.Change(4000, Timeout.Infinite);
+            }
         }
     }
 
@@ -297,6 +341,7 @@ public partial class Form1 : Form
             if (_isListening && !string.IsNullOrWhiteSpace(questionTextBox.Text))
             {
                 StopListening();
+                // Текст в questionTextBox уже содержит накопленную диктовку — сбрасывать _accumulatedText нельзя.
                 _ = HandleSendAsync();
             }
         }));
@@ -334,6 +379,7 @@ public partial class Form1 : Form
         {
             try
             {
+                _attachedImage?.Dispose();
                 _attachedImage = Image.FromFile(ofd.FileName);
                 statusLabel.Text = $"Картинка прикреплена: {Path.GetFileName(ofd.FileName)}";
             }
@@ -408,7 +454,12 @@ public partial class Form1 : Form
         }
         finally
         {
-            
+            // Освобождаем отправленное изображение (скриншот или прикреплённое фото).
+            if (!ReferenceEquals(imageToSend, _attachedImage))
+            {
+                imageToSend?.Dispose();
+            }
+            _attachedImage?.Dispose();
             _attachedImage = null;
         }
     }
@@ -421,16 +472,29 @@ public partial class Form1 : Form
             try
             {
                 string cleanText = text.Replace("*", "").Replace("#", "").Replace("`", "");
-                string url = $"https://translate.google.com/translate_tts?ie=UTF-8&q={Uri.EscapeDataString(cleanText)}&tl=ru&client=tw-ob";
+                if (string.IsNullOrWhiteSpace(cleanText)) return;
 
-                using var mediaReader = new MediaFoundationReader(url);
-                using var waveOut = new WaveOutEvent();
-                waveOut.Init(mediaReader);
-                waveOut.Play();
-                while (waveOut.PlaybackState == PlaybackState.Playing)
+                // System.Speech — полностью оффлайн и стабильно:
+                // никаких неофициальных Google TTS URL и обрезки длинных ответов.
+                if (_speechSynth == null)
                 {
-                    Thread.Sleep(100);
+                    _speechSynth = new SpeechSynthesizer();
+                    _speechSynth.SetOutputToDefaultAudioDevice();
                 }
+
+                _speechSynth.Rate = 0;
+                _speechSynth.Volume = 100;
+
+                // Обрезаем по границам предложений, если ответ очень длинный,
+                // чтобы озвучка не тянулась бесконечно.
+                const int maxSpeakLength = 600;
+                if (cleanText.Length > maxSpeakLength)
+                {
+                    int cut = cleanText.LastIndexOfAny(new[] { '.', '!', '?', '\n' }, maxSpeakLength);
+                    cleanText = cut > 0 ? cleanText.Substring(0, cut + 1) : cleanText.Substring(0, maxSpeakLength);
+                }
+
+                _speechSynth.Speak(cleanText);
             }
             catch {}
         });
@@ -488,6 +552,9 @@ public partial class Form1 : Form
         UnregisterHotKey(this.Handle, HOTKEY_ID); 
 
         StopListening();
+        _silenceTimer.Dispose();
+        _attachedImage?.Dispose();
+        _speechSynth?.Dispose();
         _voskRecognizer?.Dispose();
         _voskModel?.Dispose();
         base.OnFormClosed(e);

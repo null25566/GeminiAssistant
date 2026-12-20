@@ -14,6 +14,9 @@ public static class AssistantLogic
 {
     private static readonly HttpClient _httpClient = new HttpClient();
 
+    // Модель вынесена в константу: меняется без правки логики запроса.
+    public const string ModelId = "google/gemini-3.5-flash-lite";
+
     
     public enum AssistantMode
     {
@@ -88,7 +91,7 @@ public static class AssistantLogic
 
         var requestBody = new
         {
-            model = "google/gemini-3.5-flash-lite", 
+            model = ModelId, 
             max_tokens = 4000,
             messages = messages
         };
