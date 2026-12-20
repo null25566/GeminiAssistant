@@ -1,12 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using NAudio.Wave;
+using System.Speech.Synthesis;
 using Vosk;
 
 namespace GeminiAssistant;
@@ -20,13 +23,26 @@ public partial class Form1 : Form
     private VoskRecognizer? _voskRecognizer;
     private bool _isListening = false;
 
-    private System.Threading.Timer? _silenceTimer;
+    // Реальные индексы устройств записи (DeviceNumber), сопоставленные с позициями в micComboBox.
+    // Нужны, чтобы подпись "1. Название" / "Микрофоны не найдены" не ломала выбор устройства.
+    private readonly List<int> _micDeviceIndices = new();
+
+    // Один переиспользуемый таймер вместо пересоздания: Dispose/создание из потока NAudio гонялись.
+    private readonly System.Threading.Timer _silenceTimer;
+    private readonly object _timerLock = new();
     private string _accumulatedText = "";
+
+    private SpeechSynthesizer? _speechSynth;
 
     private Image? _attachedImage = null;
     private ComboBox modeComboBox = null!;
     private CheckBox screenCheckBox = null!;
     private Button attachImageButton = null!;
+    private CheckBox toolsCheckBox = null!;
+
+    // Подключённые MCP-серверы (встроенный + внешние из mcp.json).
+    private readonly List<McpClient> _mcpClients = new();
+    private bool _mcpInitialized = false;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, int fsModifiers, int vk);
@@ -42,6 +58,8 @@ public partial class Form1 : Form
         InitializeComponent();
         EnsureCustomControlsExist(); 
 
+        _silenceTimer = new System.Threading.Timer(OnSilenceTimeout, null, Timeout.Infinite, Timeout.Infinite);
+
         try
     {
         var assembly = System.Reflection.Assembly.GetExecutingAssembly();
@@ -55,7 +73,10 @@ public partial class Form1 : Form
     {
         
     }
-        apiKeyTextBox.Text = Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? DefaultApiKey;
+        // Ключ от OpenRouter: сначала переменная окружения, иначе значение по умолчанию.
+        apiKeyTextBox.Text = Environment.GetEnvironmentVariable("OPENROUTER_API_KEY")
+                             ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") // обратная совместимость
+                             ?? DefaultApiKey;
 
         LoadMicrophones();
         InitVoskModel();
@@ -119,11 +140,115 @@ public partial class Form1 : Form
         attachImageButton.Click += AttachImageButton_Click;
         this.Controls.Add(attachImageButton);
     }
+
+    var foundToolsCheck = this.Controls.Find("toolsCheckBox", true);
+    if (foundToolsCheck.Length > 0 && foundToolsCheck[0] is CheckBox tchk)
+    {
+        toolsCheckBox = tchk;
+    }
+    else
+    {
+        toolsCheckBox = new CheckBox
+        {
+            Name = "toolsCheckBox",
+            Text = "🛠 Инструменты ИИ (MCP)",
+            AutoSize = true,
+            ForeColor = Color.White,
+            Location = new Point(385, 82),
+        };
+        this.Controls.Add(toolsCheckBox);
+    }
 }
+
+    /// <summary>
+    /// Ленько запускает MCP-серверы при первом включении чекбокса «Инструменты ИИ»:
+    /// 1) встроенный сервер (этот же exe с флагом --mcp-server) — файлы/команды/программы;
+    /// 2) внешние серверы из mcp.json рядом с exe: { "name": { "command": "...", "arguments": "..." } }.
+    /// </summary>
+    private async Task EnsureMcpInitializedAsync()
+    {
+        if (_mcpInitialized) return;
+        _mcpInitialized = true;
+
+        try
+        {
+            // Встроенный сервер
+            string exePath = Environment.ProcessPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GeminiAssistant.exe");
+            var builtin = McpClient.Launch("tools", exePath, "--mcp-server");
+            await builtin.InitializeAsync();
+            _mcpClients.Add(builtin);
+            AppendLine($"[MCP] Сервер 'tools': {builtin.Tools.Count} инструментов");
+        }
+        catch (Exception ex)
+        {
+            AppendLine($"[MCP] Не удалось запустить встроенный сервер: {ex.Message}");
+        }
+
+        // Внешние серверы из mcp.json
+        try
+        {
+            string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mcp.json");
+            if (File.Exists(configPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+                if (doc.RootElement.TryGetProperty("mcpServers", out var servers))
+                {
+                    foreach (var server in servers.EnumerateObject())
+                    {
+                        try
+                        {
+                            string command = server.Value.TryGetProperty("command", out var c) ? c.GetString() ?? "" : "";
+                            string args = "";
+                            if (server.Value.TryGetProperty("args", out var a) && a.ValueKind == JsonValueKind.Array)
+                                args = string.Join(" ", a.EnumerateArray().Select(x => $"\"{x.GetString()}\""));
+
+                            if (string.IsNullOrWhiteSpace(command)) continue;
+
+                            var client = McpClient.Launch(SanitizeName(server.Name), command, args);
+                            await client.InitializeAsync();
+                            _mcpClients.Add(client);
+                            AppendLine($"[MCP] Сервер '{server.Name}': {client.Tools.Count} инструментов");
+                        }
+                        catch (Exception exServer)
+                        {
+                            AppendLine($"[MCP] Сервер '{server.Name}' не запустился: {exServer.Message}");
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception exCfg)
+        {
+            AppendLine($"[MCP] Ошибка чтения mcp.json: {exCfg.Message}");
+        }
+    }
+
+    private static string SanitizeName(string name)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (char ch in name)
+            sb.Append(char.IsLetterOrDigit(ch) || ch == '_' ? ch : '_');
+        return sb.ToString();
+    }
+
+    private IReadOnlyList<McpTool> AllMcpTools()
+    {
+        var list = new List<McpTool>();
+        foreach (var c in _mcpClients) list.AddRange(c.Tools);
+        return list;
+    }
+
+    private async Task<string> ExecuteMcpToolAsync(McpTool tool, Dictionary<string, object?> arguments)
+    {
+        var client = _mcpClients.FirstOrDefault(c => c.ServerName == tool.Server);
+        if (client == null) return $"[Ошибка] MCP-сервер '{tool.Server}' не подключён.";
+        return await client.CallToolAsync(tool.Name, arguments);
+    }
 
     private void LoadMicrophones()
     {
         micComboBox.Items.Clear();
+        _micDeviceIndices.Clear();
         int deviceCount = WaveIn.DeviceCount;
 
         if (deviceCount == 0)
@@ -137,6 +262,7 @@ public partial class Form1 : Form
         {
             var capabilities = WaveIn.GetCapabilities(i);
             micComboBox.Items.Add($"{i + 1}. {capabilities.ProductName}");
+            _micDeviceIndices.Add(i); // подпись "1. ..." -> реальный DeviceNumber 0
         }
 
         micComboBox.SelectedIndex = 0;
@@ -202,13 +328,24 @@ public partial class Form1 : Form
     {
         try
         {
-            int selectedDeviceIndex = micComboBox.SelectedIndex;
-            if (selectedDeviceIndex < 0) selectedDeviceIndex = 0;
+            // Берём реальный DeviceNumber по позиции в списке, а не сам SelectedIndex.
+            int selectedIndex = micComboBox.SelectedIndex;
+            if (selectedIndex < 0 || selectedIndex >= _micDeviceIndices.Count)
+            {
+                MessageBox.Show("Микрофон не выбран или не найден.", "Ошибка");
+                return;
+            }
+            int deviceNumber = _micDeviceIndices[selectedIndex];
+
+            lock (_timerLock)
+            {
+                _silenceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
 
             _accumulatedText = "";
             _waveIn = new WaveInEvent
             {
-                DeviceNumber = selectedDeviceIndex,
+                DeviceNumber = deviceNumber,
                 WaveFormat = new WaveFormat(16000, 16, 1)
             };
 
@@ -230,8 +367,10 @@ public partial class Form1 : Form
 
     private void StopListening()
     {
-        _silenceTimer?.Dispose();
-        _silenceTimer = null;
+        lock (_timerLock)
+        {
+            _silenceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
 
         if (_waveIn != null)
         {
@@ -254,6 +393,7 @@ public partial class Form1 : Form
         if (_voskRecognizer == null) return;
 
         string currentChunk = "";
+        bool isFinal = false;
 
         if (_voskRecognizer.AcceptWaveform(e.Buffer, e.BytesRecorded))
         {
@@ -263,6 +403,7 @@ public partial class Form1 : Form
             {
                 currentChunk = textProp.GetString() ?? "";
             }
+            isFinal = true;
         }
         else
         {
@@ -274,19 +415,32 @@ public partial class Form1 : Form
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(currentChunk))
-        {
-            _accumulatedText = currentChunk;
+        // Показываем уже сказанное + текущий (возможно частичный) результат,
+        // чтобы длинные фразы из нескольких финальных сегментов не терялись.
+        string displayText = _accumulatedText.Length > 0
+            ? $"{_accumulatedText} {currentChunk}".Trim()
+            : currentChunk;
 
+        if (isFinal && !string.IsNullOrWhiteSpace(currentChunk))
+        {
+            _accumulatedText = string.IsNullOrWhiteSpace(_accumulatedText)
+                ? currentChunk
+                : $"{_accumulatedText} {currentChunk}".Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(displayText))
+        {
             Invoke(() =>
             {
-                questionTextBox.Text = _accumulatedText;
-                statusLabel.Text = $"Слышу: {_accumulatedText} (жду 4 сек тишины...)";
+                questionTextBox.Text = displayText;
+                statusLabel.Text = $"Слышу: {displayText} (жду 4 сек тишины...)";
             });
 
-            
-            _silenceTimer?.Dispose();
-            _silenceTimer = new System.Threading.Timer(OnSilenceTimeout, null, 4000, Timeout.Infinite);
+            // Перезаряжаем единственный таймер вместо Dispose/создания — без гонок.
+            lock (_timerLock)
+            {
+                _silenceTimer.Change(4000, Timeout.Infinite);
+            }
         }
     }
 
@@ -297,6 +451,7 @@ public partial class Form1 : Form
             if (_isListening && !string.IsNullOrWhiteSpace(questionTextBox.Text))
             {
                 StopListening();
+                // Текст в questionTextBox уже содержит накопленную диктовку — сбрасывать _accumulatedText нельзя.
                 _ = HandleSendAsync();
             }
         }));
@@ -334,6 +489,7 @@ public partial class Form1 : Form
         {
             try
             {
+                _attachedImage?.Dispose();
                 _attachedImage = Image.FromFile(ofd.FileName);
                 statusLabel.Text = $"Картинка прикреплена: {Path.GetFileName(ofd.FileName)}";
             }
@@ -392,10 +548,29 @@ public partial class Form1 : Form
             imageToSend = AssistantLogic.CaptureScreen();
         }
 
+        // Инструменты ИИ (MCP): включаются чекбоксом, серверы стартуют ленько при первом запросе.
+        IReadOnlyList<McpTool>? mcpTools = null;
+        Func<McpTool, Dictionary<string, object?>, Task<string>>? mcpExecutor = null;
+        if (toolsCheckBox != null && toolsCheckBox.Checked)
+        {
+            statusLabel.Text = "Подключаю MCP-инструменты...";
+            await EnsureMcpInitializedAsync();
+            var allTools = AllMcpTools();
+            if (allTools.Count > 0)
+            {
+                mcpTools = allTools;
+                mcpExecutor = ExecuteMcpToolAsync;
+                AppendLine($"[MCP] Активно инструментов: {allTools.Count}");
+            }
+        }
+
         statusLabel.Text = "Статус: Отправка запроса в Gemini...";
         try
         {
-            var answer = await AssistantLogic.AskGeminiAsync(prompt, apiKey, selectedMode, imageToSend);
+            var answer = await AssistantLogic.AskGeminiAsync(
+                prompt, apiKey, selectedMode, imageToSend,
+                mcpTools, mcpExecutor,
+                onLog: t => Invoke(() => AppendLine(t)));
             AppendLine($"ИИ: {answer}");
             statusLabel.Text = "Статус: Ответ получен";
             
@@ -408,7 +583,12 @@ public partial class Form1 : Form
         }
         finally
         {
-            
+            // Освобождаем отправленное изображение (скриншот или прикреплённое фото).
+            if (!ReferenceEquals(imageToSend, _attachedImage))
+            {
+                imageToSend?.Dispose();
+            }
+            _attachedImage?.Dispose();
             _attachedImage = null;
         }
     }
@@ -421,16 +601,29 @@ public partial class Form1 : Form
             try
             {
                 string cleanText = text.Replace("*", "").Replace("#", "").Replace("`", "");
-                string url = $"https://translate.google.com/translate_tts?ie=UTF-8&q={Uri.EscapeDataString(cleanText)}&tl=ru&client=tw-ob";
+                if (string.IsNullOrWhiteSpace(cleanText)) return;
 
-                using var mediaReader = new MediaFoundationReader(url);
-                using var waveOut = new WaveOutEvent();
-                waveOut.Init(mediaReader);
-                waveOut.Play();
-                while (waveOut.PlaybackState == PlaybackState.Playing)
+                // System.Speech — полностью оффлайн и стабильно:
+                // никаких неофициальных Google TTS URL и обрезки длинных ответов.
+                if (_speechSynth == null)
                 {
-                    Thread.Sleep(100);
+                    _speechSynth = new SpeechSynthesizer();
+                    _speechSynth.SetOutputToDefaultAudioDevice();
                 }
+
+                _speechSynth.Rate = 0;
+                _speechSynth.Volume = 100;
+
+                // Обрезаем по границам предложений, если ответ очень длинный,
+                // чтобы озвучка не тянулась бесконечно.
+                const int maxSpeakLength = 600;
+                if (cleanText.Length > maxSpeakLength)
+                {
+                    int cut = cleanText.LastIndexOfAny(new[] { '.', '!', '?', '\n' }, maxSpeakLength);
+                    cleanText = cut > 0 ? cleanText.Substring(0, cut + 1) : cleanText.Substring(0, maxSpeakLength);
+                }
+
+                _speechSynth.Speak(cleanText);
             }
             catch {}
         });
@@ -488,6 +681,15 @@ public partial class Form1 : Form
         UnregisterHotKey(this.Handle, HOTKEY_ID); 
 
         StopListening();
+        _silenceTimer.Dispose();
+        // Останавливаем все MCP-серверы (дочерние процессы).
+        foreach (var client in _mcpClients)
+        {
+            try { client.Dispose(); } catch { }
+        }
+        _mcpClients.Clear();
+        _attachedImage?.Dispose();
+        _speechSynth?.Dispose();
         _voskRecognizer?.Dispose();
         _voskModel?.Dispose();
         base.OnFormClosed(e);
