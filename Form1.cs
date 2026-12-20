@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,6 +38,11 @@ public partial class Form1 : Form
     private ComboBox modeComboBox = null!;
     private CheckBox screenCheckBox = null!;
     private Button attachImageButton = null!;
+    private CheckBox toolsCheckBox = null!;
+
+    // Подключённые MCP-серверы (встроенный + внешние из mcp.json).
+    private readonly List<McpClient> _mcpClients = new();
+    private bool _mcpInitialized = false;
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, int fsModifiers, int vk);
@@ -133,7 +140,110 @@ public partial class Form1 : Form
         attachImageButton.Click += AttachImageButton_Click;
         this.Controls.Add(attachImageButton);
     }
+
+    var foundToolsCheck = this.Controls.Find("toolsCheckBox", true);
+    if (foundToolsCheck.Length > 0 && foundToolsCheck[0] is CheckBox tchk)
+    {
+        toolsCheckBox = tchk;
+    }
+    else
+    {
+        toolsCheckBox = new CheckBox
+        {
+            Name = "toolsCheckBox",
+            Text = "🛠 Инструменты ИИ (MCP)",
+            AutoSize = true,
+            ForeColor = Color.White,
+            Location = new Point(385, 82),
+        };
+        this.Controls.Add(toolsCheckBox);
+    }
 }
+
+    /// <summary>
+    /// Ленько запускает MCP-серверы при первом включении чекбокса «Инструменты ИИ»:
+    /// 1) встроенный сервер (этот же exe с флагом --mcp-server) — файлы/команды/программы;
+    /// 2) внешние серверы из mcp.json рядом с exe: { "name": { "command": "...", "arguments": "..." } }.
+    /// </summary>
+    private async Task EnsureMcpInitializedAsync()
+    {
+        if (_mcpInitialized) return;
+        _mcpInitialized = true;
+
+        try
+        {
+            // Встроенный сервер
+            string exePath = Environment.ProcessPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GeminiAssistant.exe");
+            var builtin = McpClient.Launch("tools", exePath, "--mcp-server");
+            await builtin.InitializeAsync();
+            _mcpClients.Add(builtin);
+            AppendLine($"[MCP] Сервер 'tools': {builtin.Tools.Count} инструментов");
+        }
+        catch (Exception ex)
+        {
+            AppendLine($"[MCP] Не удалось запустить встроенный сервер: {ex.Message}");
+        }
+
+        // Внешние серверы из mcp.json
+        try
+        {
+            string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mcp.json");
+            if (File.Exists(configPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+                if (doc.RootElement.TryGetProperty("mcpServers", out var servers))
+                {
+                    foreach (var server in servers.EnumerateObject())
+                    {
+                        try
+                        {
+                            string command = server.Value.TryGetProperty("command", out var c) ? c.GetString() ?? "" : "";
+                            string args = "";
+                            if (server.Value.TryGetProperty("args", out var a) && a.ValueKind == JsonValueKind.Array)
+                                args = string.Join(" ", a.EnumerateArray().Select(x => $"\"{x.GetString()}\""));
+
+                            if (string.IsNullOrWhiteSpace(command)) continue;
+
+                            var client = McpClient.Launch(SanitizeName(server.Name), command, args);
+                            await client.InitializeAsync();
+                            _mcpClients.Add(client);
+                            AppendLine($"[MCP] Сервер '{server.Name}': {client.Tools.Count} инструментов");
+                        }
+                        catch (Exception exServer)
+                        {
+                            AppendLine($"[MCP] Сервер '{server.Name}' не запустился: {exServer.Message}");
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception exCfg)
+        {
+            AppendLine($"[MCP] Ошибка чтения mcp.json: {exCfg.Message}");
+        }
+    }
+
+    private static string SanitizeName(string name)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (char ch in name)
+            sb.Append(char.IsLetterOrDigit(ch) || ch == '_' ? ch : '_');
+        return sb.ToString();
+    }
+
+    private IReadOnlyList<McpTool> AllMcpTools()
+    {
+        var list = new List<McpTool>();
+        foreach (var c in _mcpClients) list.AddRange(c.Tools);
+        return list;
+    }
+
+    private async Task<string> ExecuteMcpToolAsync(McpTool tool, Dictionary<string, object?> arguments)
+    {
+        var client = _mcpClients.FirstOrDefault(c => c.ServerName == tool.Server);
+        if (client == null) return $"[Ошибка] MCP-сервер '{tool.Server}' не подключён.";
+        return await client.CallToolAsync(tool.Name, arguments);
+    }
 
     private void LoadMicrophones()
     {
@@ -438,10 +548,29 @@ public partial class Form1 : Form
             imageToSend = AssistantLogic.CaptureScreen();
         }
 
+        // Инструменты ИИ (MCP): включаются чекбоксом, серверы стартуют ленько при первом запросе.
+        IReadOnlyList<McpTool>? mcpTools = null;
+        Func<McpTool, Dictionary<string, object?>, Task<string>>? mcpExecutor = null;
+        if (toolsCheckBox != null && toolsCheckBox.Checked)
+        {
+            statusLabel.Text = "Подключаю MCP-инструменты...";
+            await EnsureMcpInitializedAsync();
+            var allTools = AllMcpTools();
+            if (allTools.Count > 0)
+            {
+                mcpTools = allTools;
+                mcpExecutor = ExecuteMcpToolAsync;
+                AppendLine($"[MCP] Активно инструментов: {allTools.Count}");
+            }
+        }
+
         statusLabel.Text = "Статус: Отправка запроса в Gemini...";
         try
         {
-            var answer = await AssistantLogic.AskGeminiAsync(prompt, apiKey, selectedMode, imageToSend);
+            var answer = await AssistantLogic.AskGeminiAsync(
+                prompt, apiKey, selectedMode, imageToSend,
+                mcpTools, mcpExecutor,
+                onLog: t => Invoke(() => AppendLine(t)));
             AppendLine($"ИИ: {answer}");
             statusLabel.Text = "Статус: Ответ получен";
             
@@ -553,6 +682,12 @@ public partial class Form1 : Form
 
         StopListening();
         _silenceTimer.Dispose();
+        // Останавливаем все MCP-серверы (дочерние процессы).
+        foreach (var client in _mcpClients)
+        {
+            try { client.Dispose(); } catch { }
+        }
+        _mcpClients.Clear();
         _attachedImage?.Dispose();
         _speechSynth?.Dispose();
         _voskRecognizer?.Dispose();
