@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace GeminiAssistant;
@@ -133,8 +134,8 @@ public static class BuiltinMcpServer
         };
     }
 
-    private static object ParseSchema(string json) =>
-        System.Text.Json.JsonSerializer.Deserialize<object>(json)!;
+    private static JsonElement ParseSchema(string json) =>
+        JsonDocument.Parse(json).RootElement.Clone();
 
     private static object HandleToolCall(JsonElement root)
     {

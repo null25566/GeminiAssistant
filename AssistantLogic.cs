@@ -161,11 +161,11 @@ public static class AssistantLogic
             var message = choices[0].GetProperty("message");
 
             // Модель просит вызвать инструменты?
-            bool wantsTools = toolsPayload != null
-                              && round < maxToolRounds
-                              && message.TryGetProperty("tool_calls", out var toolCalls)
-                              && toolCalls.ValueKind == JsonValueKind.Array
-                              && toolCalls.GetArrayLength() > 0;
+            JsonElement toolCalls = default;
+            bool hasToolCalls = message.TryGetProperty("tool_calls", out toolCalls)
+                                && toolCalls.ValueKind == JsonValueKind.Array
+                                && toolCalls.GetArrayLength() > 0;
+            bool wantsTools = toolsPayload != null && round < maxToolRounds && hasToolCalls;
 
             if (!wantsTools)
             {

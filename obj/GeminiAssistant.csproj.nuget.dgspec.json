@@ -1,20 +1,20 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\null25565\\Desktop\\GeminiAssistant\\GeminiAssistant.csproj": {}
+    "/workspace/GeminiAssistant.csproj": {}
   },
   "projects": {
-    "C:\\Users\\null25565\\Desktop\\GeminiAssistant\\GeminiAssistant.csproj": {
+    "/workspace/GeminiAssistant.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\Users\\null25565\\Desktop\\GeminiAssistant\\GeminiAssistant.csproj",
+        "projectUniqueName": "/workspace/GeminiAssistant.csproj",
         "projectName": "GeminiAssistant",
-        "projectPath": "C:\\Users\\null25565\\Desktop\\GeminiAssistant\\GeminiAssistant.csproj",
-        "packagesPath": "C:\\Users\\null25565\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\null25565\\Desktop\\GeminiAssistant\\obj\\",
+        "projectPath": "/workspace/GeminiAssistant.csproj",
+        "packagesPath": "/root/.nuget/packages/",
+        "outputPath": "/workspace/obj/",
         "projectStyle": "PackageReference",
         "configFilePaths": [
-          "C:\\Users\\null25565\\AppData\\Roaming\\NuGet\\NuGet.Config"
+          "/root/.nuget/NuGet/NuGet.Config"
         ],
         "originalTargetFrameworks": [
           "net8.0-windows"
@@ -67,6 +67,12 @@
           ],
           "assetTargetFallback": true,
           "warn": true,
+          "downloadDependencies": [
+            {
+              "name": "Microsoft.WindowsDesktop.App.Ref",
+              "version": "[8.0.34, 8.0.34]"
+            }
+          ],
           "frameworkReferences": {
             "Microsoft.NETCore.App": {
               "privateAssets": "all"
@@ -75,7 +81,7 @@
               "privateAssets": "none"
             }
           },
-          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\8.0.423/PortableRuntimeIdentifierGraph.json"
+          "runtimeIdentifierGraphPath": "/root/.dotnet/sdk/8.0.428/PortableRuntimeIdentifierGraph.json"
         }
       }
     }
